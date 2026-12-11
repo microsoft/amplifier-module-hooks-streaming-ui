@@ -10,6 +10,96 @@ from amplifier_module_hooks_streaming_ui import StreamingUIHooks
 from amplifier_module_hooks_streaming_ui import mount
 
 
+class TestToolDisplaySanitization:
+    """External fields are sanitized independently of module-authored styling."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("child", [False, True])
+    @pytest.mark.parametrize("phase", ["pre", "post"])
+    @pytest.mark.parametrize(
+        "control",
+        [
+            "\x1b[2J",
+            "\x1b]52;c;clipboard\x07",
+            "\x1b]0;title\x1b\\",
+            "\x00\x08\r\x7f\x85",
+            "\u202e\u2066\u2069",
+            "\x1b[",
+        ],
+    )
+    async def test_external_controls_do_not_reach_terminal(
+        self, capsys, child, phase, control
+    ):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=5, show_token_usage=False
+        )
+        data = {
+            "tool_name": f"read{control}",
+            "session_id": f"root-child_worker{control}" if child else "root",
+            "tool_input": {"path": f"ordinary{control}\nnext\tcolumn"},
+            "tool_response": {"output": f"ordinary{control}\nnext\tcolumn"},
+        }
+
+        handler = hooks.handle_tool_pre if phase == "pre" else hooks.handle_tool_post
+        result = await handler(f"tool:{phase}", data)
+
+        assert result.action == "continue"
+        output = capsys.readouterr().out
+        # Only this module's own cyan/dim/reset SGR sequences may survive.
+        assert "\x1b[36m" in output
+        plain = re.sub(r"\x1b\[(?:36|2|0)m", "", output)
+        assert "\x1b" not in plain
+        assert all(
+            c in ("\n", "\t") or (0x20 <= ord(c) <= 0x7E) or ord(c) > 0x9F
+            for c in plain
+        )
+        assert not any(c in plain for c in "\u202e\u2066\u2069")
+        assert "ordinary" in plain
+        assert "next\tcolumn" in plain
+        assert "Using tool: read" in plain if phase == "pre" else "Tool result: read" in plain
+
+    @pytest.mark.asyncio
+    async def test_spawn_label_is_sanitized_and_following_field_is_independent(self, capsys):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=5, show_token_usage=False
+        )
+        await hooks.handle_tool_pre(
+            "tool:pre",
+            {
+                "tool_name": "delegate",
+                "tool_input": {"agent": "worker\x1b]52;c;clipboard\x07"},
+            },
+        )
+        await hooks.handle_tool_post(
+            "tool:post", {"tool_name": "read\x1b[", "tool_response": {"output": "intact"}}
+        )
+        output = capsys.readouterr().out
+        assert "worker working" in output
+        assert "clipboard" not in output
+        assert "\x1b]" not in output
+        assert "intact" in output
+
+    @pytest.mark.asyncio
+    async def test_sanitization_precedes_line_truncation(self, capsys):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=2, show_token_usage=False
+        )
+        await hooks.handle_tool_post(
+            "tool:post",
+            {
+                "tool_name": "read",
+                "tool_response": {
+                    "output": "first\x1b]52;c;hidden\nacross\nlines\x07\nsecond"
+                },
+            },
+        )
+        output = capsys.readouterr().out
+        assert "first" in output
+        assert "second" in output
+        assert "hidden" not in output
+        assert "across" not in output
+
+
 class TestStreamingUIHooksInit:
     """Test StreamingUIHooks initialization."""
 
