@@ -1378,9 +1378,9 @@ def _sanitize_delta(text: str, pending: str) -> tuple[str, str]:
 
 def _sanitize_display_field(value: Any) -> str:
     """Sanitize a complete field without carrying escape state into another field."""
-    cleaned, _pending = _sanitize_delta(str(value), "")
+    cleaned, pending = _sanitize_delta(str(value), "")
     # An incomplete trailing escape belongs to this field, not the next event.
-    return cleaned
+    return cleaned + ("[incomplete terminal sequence omitted]" if pending else "")
 
 
 def _parse_agent(session_id: str | None) -> str | None:

@@ -99,6 +99,39 @@ class TestToolDisplaySanitization:
         assert "hidden" not in output
         assert "across" not in output
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["pre", "post"])
+    @pytest.mark.parametrize(
+        ("tail", "expected"),
+        [
+            ("\x1b", "[incomplete terminal sequence omitted]"),
+            ("\x1b[", ""),
+            ("\x1b]52;c;unfinished\nordinary text", "52;c;unfinished"),
+            ("\x1bPunfinished\nordinary text", "unfinished"),
+        ],
+    )
+    async def test_incomplete_sequences_are_inert(self, capsys, phase, tail, expected):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=5, show_token_usage=False
+        )
+        handler = hooks.handle_tool_pre if phase == "pre" else hooks.handle_tool_post
+        await handler(
+            f"tool:{phase}",
+            {
+                "tool_name": "read",
+                "tool_input": "prefix" + tail,
+                "tool_response": {"output": "prefix" + tail},
+                "session_id": None,
+            },
+        )
+        output = capsys.readouterr().out
+        assert "prefix" + expected in output
+        assert "[None]" not in output
+        if "ordinary text" in tail:
+            assert "ordinary text" in output
+        plain = re.sub(r"\x1b\[(?:36|2|0)m", "", output)
+        assert "\x1b" not in plain
+
 
 class TestStreamingUIHooksInit:
     """Test StreamingUIHooks initialization."""
