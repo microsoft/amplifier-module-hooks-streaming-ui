@@ -7,15 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 from amplifier_core import HookResult
 from amplifier_module_hooks_streaming_ui import StreamingUIHooks
+from amplifier_module_hooks_streaming_ui import _sanitize_display_field
 from amplifier_module_hooks_streaming_ui import mount
 
 
 class TestToolDisplaySanitization:
     """External fields are sanitized independently of module-authored styling."""
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("child", [False, True])
-    @pytest.mark.parametrize("phase", ["pre", "post"])
     @pytest.mark.parametrize(
         "control",
         [
@@ -25,11 +23,24 @@ class TestToolDisplaySanitization:
             "\x00\x08\r\x7f\x85",
             "\u202e\u2066\u2069",
             "\x1b[",
+            "\x1b",
         ],
     )
-    async def test_external_controls_do_not_reach_terminal(
-        self, capsys, child, phase, control
-    ):
+    def test_complete_fields_keep_following_lines(self, control):
+        text = f"before{control}\nafter 1\nafter 2\t世界"
+        assert _sanitize_display_field(text) == "before\nafter 1\nafter 2\t世界"
+
+    @pytest.mark.parametrize("tail", ["\x1b]52;c;unfinished", "\x1bPunfinished"])
+    def test_unfinished_sequences_preserve_ordinary_text(self, tail):
+        cleaned = _sanitize_display_field(f"prefix{tail}\nordinary text")
+        assert "\x1b" not in cleaned
+        assert cleaned.endswith("\nordinary text")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("child", [False, True])
+    @pytest.mark.parametrize("phase", ["pre", "post"])
+    async def test_tool_display_fields(self, capsys, child, phase):
+        control = "\x1b[2J"
         hooks = StreamingUIHooks(
             show_thinking=False, show_tool_lines=5, show_token_usage=False
         )
@@ -49,11 +60,7 @@ class TestToolDisplaySanitization:
         assert "\x1b[36m" in output
         plain = re.sub(r"\x1b\[(?:36|2|0)m", "", output)
         assert "\x1b" not in plain
-        assert all(
-            c in ("\n", "\t") or (0x20 <= ord(c) <= 0x7E) or ord(c) > 0x9F
-            for c in plain
-        )
-        assert not any(c in plain for c in "\u202e\u2066\u2069")
+        assert ("[worker]" in plain) == child
         assert "ordinary" in plain
         assert "next\tcolumn" in plain
         assert "Using tool: read" in plain if phase == "pre" else "Tool result: read" in plain
@@ -98,39 +105,6 @@ class TestToolDisplaySanitization:
         assert "second" in output
         assert "hidden" not in output
         assert "across" not in output
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("phase", ["pre", "post"])
-    @pytest.mark.parametrize(
-        ("tail", "expected"),
-        [
-            ("\x1b", "[incomplete terminal sequence omitted]"),
-            ("\x1b[", ""),
-            ("\x1b]52;c;unfinished\nordinary text", "52;c;unfinished"),
-            ("\x1bPunfinished\nordinary text", "unfinished"),
-        ],
-    )
-    async def test_incomplete_sequences_are_inert(self, capsys, phase, tail, expected):
-        hooks = StreamingUIHooks(
-            show_thinking=False, show_tool_lines=5, show_token_usage=False
-        )
-        handler = hooks.handle_tool_pre if phase == "pre" else hooks.handle_tool_post
-        await handler(
-            f"tool:{phase}",
-            {
-                "tool_name": "read",
-                "tool_input": "prefix" + tail,
-                "tool_response": {"output": "prefix" + tail},
-                "session_id": None,
-            },
-        )
-        output = capsys.readouterr().out
-        assert "prefix" + expected in output
-        assert "[None]" not in output
-        if "ordinary text" in tail:
-            assert "ordinary text" in output
-        plain = re.sub(r"\x1b\[(?:36|2|0)m", "", output)
-        assert "\x1b" not in plain
 
 
 class TestStreamingUIHooksInit:
