@@ -902,12 +902,15 @@ class StreamingUIHooks:
 
         # Detect if this is a sub-agent's tool call
         agent_name = self._parse_agent_from_session_id(session_id)
+        if agent_name:
+            agent_name = _sanitize_display_field(agent_name)
 
         # Format tool input for display with proper formatting
-        input_str = self._format_for_display(tool_input)
+        input_str = _sanitize_display_field(self._format_for_display(tool_input))
         truncated = self._truncate_lines(input_str, self.show_tool_lines)
 
         is_spawn = tool_name in self._spawn_tools
+        tool_name = _sanitize_display_field(tool_name)
 
         if agent_name:
             # Sub-agent tool call: direct print (no live panel to pause).
@@ -915,22 +918,17 @@ class StreamingUIHooks:
             # Indent each line of arguments
             for line in truncated.split("\n"):
                 print(f"    \033[36m│\033[0m  \033[2m{line}\033[0m")
-            if is_spawn:
-                agent_label = (
-                    (tool_input or {}).get("agent") or tool_name or "sub-agent"
-                )
-                print(f"\033[2m⏳ {agent_label} working…\033[0m")
         else:
             # Parent tool call.
             print(f"\n\033[36m🔧 Using tool: {tool_name}\033[0m")
             # Indent each line of arguments
             for line in truncated.split("\n"):
                 print(f"   \033[2m{line}\033[0m")
-            if is_spawn:
-                agent_label = (
-                    (tool_input or {}).get("agent") or tool_name or "sub-agent"
-                )
-                print(f"\033[2m⏳ {agent_label} working…\033[0m")
+
+        if is_spawn:
+            agent = (tool_input or {}).get("agent")
+            agent_label = _sanitize_display_field(agent) if agent else tool_name
+            print(f"\033[2m⏳ {agent_label or 'sub-agent'} working…\033[0m")
 
         return HookResult(action="continue")
 
@@ -952,6 +950,9 @@ class StreamingUIHooks:
 
         # Detect if this is a sub-agent's tool result
         agent_name = self._parse_agent_from_session_id(session_id)
+        if agent_name:
+            agent_name = _sanitize_display_field(agent_name)
+        tool_name = _sanitize_display_field(tool_name)
 
         # Extract output from result (handle different result formats)
         if isinstance(result, dict):
@@ -989,7 +990,9 @@ class StreamingUIHooks:
             success = True
 
         # Truncate output for display
-        truncated = self._truncate_lines(output, self.show_tool_lines)
+        truncated = self._truncate_lines(
+            _sanitize_display_field(output), self.show_tool_lines
+        )
 
         # Choose icon based on success
         icon = "✅" if success else "❌"
@@ -1350,8 +1353,12 @@ def _sanitize_delta(text: str, pending: str) -> tuple[str, str]:
             new_pending = tail
             full = full[:last_esc]
 
-    # Strip every complete escape sequence we recognize.
-    cleaned = _OSC_RE.sub("", full)
+    return _sanitize_display_field(full), new_pending
+
+
+def _sanitize_display_field(value: Any) -> str:
+    """Strip controls without holding back text for a future streaming delta."""
+    cleaned = _OSC_RE.sub("", str(value))
     cleaned = _CSI_RE.sub("", cleaned)
     cleaned = _FPFS_RE.sub("", cleaned)
 
@@ -1365,7 +1372,7 @@ def _sanitize_delta(text: str, pending: str) -> tuple[str, str]:
         if c in ("\n", "\t") or (0x20 <= ord(c) <= 0x7E) or ord(c) > 0x9F
     )
 
-    return cleaned, new_pending
+    return cleaned
 
 
 def _parse_agent(session_id: str | None) -> str | None:

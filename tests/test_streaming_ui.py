@@ -7,7 +7,104 @@ from unittest.mock import MagicMock, patch
 import pytest
 from amplifier_core import HookResult
 from amplifier_module_hooks_streaming_ui import StreamingUIHooks
+from amplifier_module_hooks_streaming_ui import _sanitize_display_field
 from amplifier_module_hooks_streaming_ui import mount
+
+
+class TestToolDisplaySanitization:
+    """External fields are sanitized independently of module-authored styling."""
+
+    @pytest.mark.parametrize(
+        "control",
+        [
+            "\x1b[2J",
+            "\x1b]52;c;clipboard\x07",
+            "\x1b]0;title\x1b\\",
+            "\x00\x08\r\x7f\x85",
+            "\u202e\u2066\u2069",
+            "\x1b[",
+            "\x1b",
+        ],
+    )
+    def test_complete_fields_keep_following_lines(self, control):
+        text = f"before{control}\nafter 1\nafter 2\t世界"
+        assert _sanitize_display_field(text) == "before\nafter 1\nafter 2\t世界"
+
+    @pytest.mark.parametrize("tail", ["\x1b]52;c;unfinished", "\x1bPunfinished"])
+    def test_unfinished_sequences_preserve_ordinary_text(self, tail):
+        cleaned = _sanitize_display_field(f"prefix{tail}\nordinary text")
+        assert "\x1b" not in cleaned
+        assert cleaned.endswith("\nordinary text")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("child", [False, True])
+    @pytest.mark.parametrize("phase", ["pre", "post"])
+    async def test_tool_display_fields(self, capsys, child, phase):
+        control = "\x1b[2J"
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=5, show_token_usage=False
+        )
+        data = {
+            "tool_name": f"read{control}",
+            "session_id": f"root-child_worker{control}" if child else "root",
+            "tool_input": {"path": f"ordinary{control}\nnext\tcolumn"},
+            "tool_response": {"output": f"ordinary{control}\nnext\tcolumn"},
+        }
+
+        handler = hooks.handle_tool_pre if phase == "pre" else hooks.handle_tool_post
+        result = await handler(f"tool:{phase}", data)
+
+        assert result.action == "continue"
+        output = capsys.readouterr().out
+        # Only this module's own cyan/dim/reset SGR sequences may survive.
+        assert "\x1b[36m" in output
+        plain = re.sub(r"\x1b\[(?:36|2|0)m", "", output)
+        assert "\x1b" not in plain
+        assert ("[worker]" in plain) == child
+        assert "ordinary" in plain
+        assert "next\tcolumn" in plain
+        assert "Using tool: read" in plain if phase == "pre" else "Tool result: read" in plain
+
+    @pytest.mark.asyncio
+    async def test_spawn_label_is_sanitized_and_following_field_is_independent(self, capsys):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=5, show_token_usage=False
+        )
+        await hooks.handle_tool_pre(
+            "tool:pre",
+            {
+                "tool_name": "delegate",
+                "tool_input": {"agent": "worker\x1b]52;c;clipboard\x07"},
+            },
+        )
+        await hooks.handle_tool_post(
+            "tool:post", {"tool_name": "read\x1b[", "tool_response": {"output": "intact"}}
+        )
+        output = capsys.readouterr().out
+        assert "worker working" in output
+        assert "clipboard" not in output
+        assert "\x1b]" not in output
+        assert "intact" in output
+
+    @pytest.mark.asyncio
+    async def test_sanitization_precedes_line_truncation(self, capsys):
+        hooks = StreamingUIHooks(
+            show_thinking=False, show_tool_lines=2, show_token_usage=False
+        )
+        await hooks.handle_tool_post(
+            "tool:post",
+            {
+                "tool_name": "read",
+                "tool_response": {
+                    "output": "first\x1b]52;c;hidden\nacross\nlines\x07\nsecond"
+                },
+            },
+        )
+        output = capsys.readouterr().out
+        assert "first" in output
+        assert "second" in output
+        assert "hidden" not in output
+        assert "across" not in output
 
 
 class TestStreamingUIHooksInit:
