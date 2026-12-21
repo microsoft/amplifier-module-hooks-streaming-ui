@@ -692,7 +692,7 @@ class StreamingUIHooks:
                     or _flatten_reasoning_block(block)
                 )
 
-                if thinking_text:
+                if thinking_text and thinking_text.strip():
                     # Use the shared _thinking_renderable for both parent and
                     # sub-agent: full-width, dim+framed, left-aligned headings —
                     # identical to what the streaming Live preview shows, so the
@@ -1586,12 +1586,17 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
     channel, synthesized by loop-streaming). Two flavors based on session_id:
 
     Parent flavor (session_id has no underscore-agent suffix):
-      - text / thinking blocks: Rich Live(Markdown(buffer), transient=True)
-        opened at llm:stream_block_start, updated on deltas, closed at
-        llm:stream_block_end. _tail_buffer() keeps the renderable bounded
-        to terminal height so Rich's restore_cursor() clear is accurate.
-        Final display handled by the atomic renderer via
-        content_block:end (from loop-streaming with full assembled payload).
+      - text blocks: Rich Live(_text_renderable(buffer), transient=True) opened
+        at llm:stream_block_start, updated on deltas, closed at
+        llm:stream_block_end.
+      - thinking blocks: Rich Live(_thinking_renderable(buffer), transient=True)
+        deferred until the first non-empty thinking delta arrives (avoiding an
+        empty framed box during buffered or omitted thinking), updated on
+        deltas, closed at llm:stream_block_end.
+      - _tail_buffer() / _fit_tail_to_height() keep the renderable bounded to
+        terminal height so Rich's restore_cursor() clear is accurate. Final
+        display handled by the atomic renderer via content_block:end (from
+        loop-streaming with full assembled payload).
       - tool_use blocks: print "Building tool call: <name>..." placeholder
         at llm:stream_block_start. No Live region. The existing atomic flow
         paints the formatted tool box via tool:pre/tool:post events later.
@@ -1642,6 +1647,38 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
             s = {"agent": _parse_agent(sid), "blocks": {}}
             state[sid] = s
         return s
+
+    def _start_live(initial: Any) -> Live | None:
+        # THROTTLE/COALESCE spike: auto_refresh=False -- Rich's
+        # background refresh thread (the old refresh_per_second=10)
+        # repaints on its own schedule REGARDLESS of live.update()
+        # calls, so it cannot be throttled by skipping updates.
+        # Disabling it and driving live.update(..., refresh=...)
+        # ourselves in _on_delta is the only way to actually
+        # control repaint cadence while a steer is being composed.
+        try:
+            live = Live(
+                initial,
+                console=parent_console,
+                transient=True,
+                auto_refresh=False,
+                # ROOT-CAUSE FIX (Option B): don't let Rich wrap
+                # console.file in its own FileProxy. With the dynamic
+                # Console (file=None, above) each write already
+                # re-resolves sys.stdout at call time; adding Rich's
+                # redirect_stdout FileProxy on top is an unnecessary
+                # indirection Rich would otherwise have to unwrap via
+                # rich_proxied_file. Keeping this False routes writes
+                # straight to the dynamically-resolved stdout (the
+                # StdoutProxy during a turn, real stdout otherwise).
+                redirect_stdout=False,
+            )
+            live.start()
+            return live
+        except Exception:
+            # If Live can't start, fall back to no transient
+            # (delta handler will plain-print to stdout).
+            return None
 
     def _close_live(block: dict[str, Any]) -> None:
         live = block.get("live")
@@ -1700,6 +1737,7 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
             "type": btype,
             "buffer": "",
             "live": None,
+            "live_deferred": False,
             "escape_pending": "",
             "name": data.get("name"),
             # THROTTLE/COALESCE spike: monotonic timestamp of the last
@@ -1721,55 +1759,23 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
                     )
                 except BrokenPipeError:
                     pass
-            elif btype in ("text", "thinking"):
+            elif btype == "thinking":
+                # Defer opening the Rich Live thinking box until the first
+                # non-empty thinking delta arrives. Models such as Claude 5.6
+                # buffer summarized thinking until reasoning finishes (sending
+                # empty keepalive deltas in the meantime) or omit thinking text
+                # entirely; starting Live here would display an empty framed
+                # "Thinking:" box for the entire reasoning phase or flash blank.
+                block["live_deferred"] = True
+            elif btype == "text":
                 # Open Rich Live region. transient=True: Rich clears the
                 # region on stop() via restore_cursor() which uses render-
                 # height arithmetic. With _tail_buffer() keeping the Live
                 # renderable bounded to terminal height, the clear is
                 # always correct (no overflow into scrollback).
-
-                try:
-                    if btype == "thinking":
-                        # Start with framed renderable so even the first
-                        # frame shows "Thinking:" + dark-gray border.
-                        try:
-                            w = parent_console.size.width
-                        except Exception:
-                            w = 80
-                        initial: Any = _thinking_renderable("", width=w)
-                    else:
-                        # Text blocks lead with the bold-green "Amplifier:"
-                        # label INSIDE the transient Live (see _text_renderable).
-                        initial = _text_renderable("")
-                    # THROTTLE/COALESCE spike: auto_refresh=False -- Rich's
-                    # background refresh thread (the old refresh_per_second=10)
-                    # repaints on its own schedule REGARDLESS of live.update()
-                    # calls, so it cannot be throttled by skipping updates.
-                    # Disabling it and driving live.update(..., refresh=...)
-                    # ourselves in _on_delta is the only way to actually
-                    # control repaint cadence while a steer is being composed.
-                    live = Live(
-                        initial,
-                        console=parent_console,
-                        transient=True,
-                        auto_refresh=False,
-                        # ROOT-CAUSE FIX (Option B): don't let Rich wrap
-                        # console.file in its own FileProxy. With the dynamic
-                        # Console (file=None, above) each write already
-                        # re-resolves sys.stdout at call time; adding Rich's
-                        # redirect_stdout FileProxy on top is an unnecessary
-                        # indirection Rich would otherwise have to unwrap via
-                        # rich_proxied_file. Keeping this False routes writes
-                        # straight to the dynamically-resolved stdout (the
-                        # StdoutProxy during a turn, real stdout otherwise).
-                        redirect_stdout=False,
-                    )
-                    live.start()
-                    block["live"] = live
-                except Exception:
-                    # If Live can't start, fall back to no transient
-                    # (delta handler will plain-print to stdout).
-                    block["live"] = None
+                # Text blocks lead with the bold-green "Amplifier:"
+                # label INSIDE the transient Live (see _text_renderable).
+                block["live"] = _start_live(_text_renderable(""))
         # Sub-agent flavor: no setup needed at start. The line buffer
         # is initialized as part of the block dict above.
         return HookResult(action="continue")
@@ -1796,6 +1802,7 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
                 "type": data.get("block_type", "text"),
                 "buffer": "",
                 "live": None,
+                "live_deferred": False,
                 "escape_pending": "",
                 "name": None,
                 "last_refresh": 0.0,
@@ -1810,6 +1817,30 @@ def _make_streaming_overlay(hooks_instance: "StreamingUIHooks"):
         agent = s["agent"]
 
         if agent is None:
+            btype = block.get("type", "text")
+            if btype == "thinking" and block.get("live_deferred"):
+                # Keep waiting while only whitespace has arrived so we neither
+                # open an empty framed thinking box nor leak whitespace to stdout.
+                if not block["buffer"].strip():
+                    return HookResult(action="continue")
+                block["live_deferred"] = False
+                try:
+                    console_height = parent_console.size.height
+                    console_width = parent_console.size.width
+                except Exception:
+                    console_height = 24
+                    console_width = 80
+                budget = max(5, console_height - 5 - 4)
+                initial_tail = _fit_tail_to_height(
+                    block["buffer"],
+                    budget,
+                    lambda t: _thinking_renderable(t, width=console_width),
+                    parent_console,
+                )
+                block["live"] = _start_live(
+                    _thinking_renderable(initial_tail, width=console_width)
+                )
+
             # Parent: update Live with progressive renderable.
             # Thinking blocks get the shared framed+dim renderable so the
             # streaming preview and the final atomic render look identical.

@@ -1118,3 +1118,219 @@ def test_bright_final_has_no_dim():
     out = _render_text_renderable(dim=False)
     assert "Amplifier:" in out and "hello world" in out
     assert "\x1b[2m" not in out
+
+
+# ---------------------------------------------------------------------------
+# Deferred thinking Live overlay (Claude 5.6 buffered/omitted thinking)
+# ---------------------------------------------------------------------------
+
+
+class TestDeferredThinkingOverlay:
+    """Thinking Live box is deferred until the first non-empty thinking delta."""
+
+    @pytest.mark.asyncio
+    async def test_empty_thinking_keepalives_never_open_live_box(self):
+        """start + empty/whitespace keepalives + end must never open a Live box."""
+        import amplifier_module_hooks_streaming_ui as _mod
+
+        buf = io.StringIO()
+        hooks = StreamingUIHooks(
+            show_thinking=True,
+            show_tool_lines=5,
+            show_token_usage=True,
+            overlay_active=True,
+        )
+        with patch.object(_mod, "Live") as mock_live_cls, patch("sys.stdout", buf):
+            overlay = _mod._make_streaming_overlay(hooks)
+            start_h = overlay["llm:stream_block_start"]
+            delta_h = overlay["llm:stream_block_delta"]
+            end_h = overlay["llm:stream_block_end"]
+            sid = "sess-parent"
+
+            await start_h(
+                "llm:stream_block_start",
+                {"session_id": sid, "block_index": 0, "block_type": "thinking"},
+            )
+            mock_live_cls.assert_not_called()
+
+            # Claude 5.6 sends empty keepalive deltas while reasoning or omits text
+            for keepalive in ("", "", "   \n\t ", "\x1b[0m"):
+                await delta_h(
+                    "llm:stream_block_delta",
+                    {
+                        "session_id": sid,
+                        "block_index": 0,
+                        "block_type": "thinking",
+                        "text": keepalive,
+                    },
+                )
+            mock_live_cls.assert_not_called()
+
+            await end_h(
+                "llm:stream_block_end",
+                {"session_id": sid, "block_index": 0},
+            )
+
+        mock_live_cls.assert_not_called()
+        assert buf.getvalue() == ""
+
+    @pytest.mark.asyncio
+    async def test_thinking_live_opens_on_first_non_empty_delta_and_renders_cleanly(
+        self,
+    ):
+        """Empty keepalives stay quiet; first non-empty delta opens Live and renders cleanly."""
+        import amplifier_module_hooks_streaming_ui as _mod
+
+        buf = io.StringIO()
+        hooks = StreamingUIHooks(
+            show_thinking=True,
+            show_tool_lines=5,
+            show_token_usage=True,
+            overlay_active=True,
+        )
+        with patch.object(_mod, "Live") as mock_live_cls, patch("sys.stdout", buf):
+            mock_live = MagicMock()
+            mock_live_cls.return_value = mock_live
+
+            overlay = _mod._make_streaming_overlay(hooks)
+            start_h = overlay["llm:stream_block_start"]
+            delta_h = overlay["llm:stream_block_delta"]
+            end_h = overlay["llm:stream_block_end"]
+            sid = "sess-parent"
+
+            await start_h(
+                "llm:stream_block_start",
+                {"session_id": sid, "block_index": 0, "block_type": "thinking"},
+            )
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": "",
+                },
+            )
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": "",
+                },
+            )
+            mock_live_cls.assert_not_called()
+
+            # First non-empty delta (e.g. burst summary or title update)
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": "Inspecting module hooks...",
+                },
+            )
+            assert mock_live_cls.call_count == 1
+            mock_live.start.assert_called_once()
+            assert mock_live.update.call_count == 1
+            assert mock_live.update.call_args.kwargs.get("refresh") is True
+
+            # Subsequent delta reuses the same Live instance
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": " Found the deferred overlay path.",
+                },
+            )
+            assert mock_live_cls.call_count == 1
+            assert mock_live.update.call_count == 2
+
+            await end_h(
+                "llm:stream_block_end",
+                {"session_id": sid, "block_index": 0},
+            )
+
+        mock_live.stop.assert_called_once()
+        out = buf.getvalue()
+        assert "Thinking:" in out
+        assert "Inspecting module hooks..." in out
+        assert "Found the deferred overlay path." in out
+
+    @pytest.mark.asyncio
+    async def test_thinking_deferred_live_failure_falls_back_once_to_stdout(self):
+        """If Live raises on first non-empty thinking delta, fall back without retrying."""
+        import amplifier_module_hooks_streaming_ui as _mod
+
+        buf = io.StringIO()
+        hooks = StreamingUIHooks(
+            show_thinking=True,
+            show_tool_lines=5,
+            show_token_usage=True,
+            overlay_active=True,
+        )
+        with (
+            patch.object(_mod, "Live", side_effect=RuntimeError("no tty")) as mock_live,
+            patch("sys.stdout", buf),
+        ):
+            overlay = _mod._make_streaming_overlay(hooks)
+            start_h = overlay["llm:stream_block_start"]
+            delta_h = overlay["llm:stream_block_delta"]
+            sid = "sess-parent"
+
+            await start_h(
+                "llm:stream_block_start",
+                {"session_id": sid, "block_index": 0, "block_type": "thinking"},
+            )
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": "Part 1. ",
+                },
+            )
+            await delta_h(
+                "llm:stream_block_delta",
+                {
+                    "session_id": sid,
+                    "block_index": 0,
+                    "block_type": "thinking",
+                    "text": "Part 2.",
+                },
+            )
+
+        assert mock_live.call_count == 1
+        assert buf.getvalue() == "Part 1. Part 2."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_thinking", ["", "   \n\t  "])
+    async def test_handle_content_block_end_skips_empty_thinking(
+        self, capsys, empty_thinking
+    ):
+        """Non-overlay content_block:end paints nothing for empty/whitespace thinking."""
+        hooks = StreamingUIHooks(
+            show_thinking=True,
+            show_tool_lines=5,
+            show_token_usage=True,
+            overlay_active=False,
+        )
+        hooks.thinking_blocks[0] = {"started": True, "agent": None}
+
+        result = await hooks.handle_content_block_end(
+            "content_block:end",
+            {
+                "block_index": 0,
+                "block": {"type": "thinking", "thinking": empty_thinking},
+            },
+        )
+
+        assert result.action == "continue"
+        assert 0 not in hooks.thinking_blocks
+        captured = capsys.readouterr()
+        assert captured.out == ""
